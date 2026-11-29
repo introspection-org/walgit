@@ -6,6 +6,31 @@ use walgit_store::{GetOptions, GetResult, ObjectStore};
 use crate::error::WalError;
 use crate::handle::RepoHandle;
 
+/// The object at a listed segment's key must be the bytes the manifest
+/// committed: exactly `size` once sealed, at least `size` while appendable.
+/// Anything else is another writer's object at a key the committed one no
+/// longer holds, and replaying it would fold an uncommitted entry.
+pub(crate) fn check_segment_size(
+    seg: &walgit_proto::v1::LogSegmentRef,
+    actual: u64,
+) -> Result<(), WalError> {
+    let ok = if seg.sealed {
+        actual == seg.size
+    } else {
+        actual >= seg.size
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(WalError::Corrupt(format!(
+            "log segment {} is {actual} bytes but the manifest committed {}{}",
+            seg.key,
+            if seg.sealed { "" } else { "at least " },
+            seg.size
+        )))
+    }
+}
+
 /// Read log entries in [`from_seq`, `to_seq`] through `manifest`'s segments. If
 /// `to_seq` is None, read up to `manifest.head_seq`.
 pub(crate) async fn read_log_manifest(
@@ -33,6 +58,7 @@ pub(crate) async fn read_log_manifest(
         let res = handle.store.get(&seg.key, GetOptions::default()).await?;
         let bytes = match res {
             GetResult::Object { meta, body } => {
+                check_segment_size(seg, meta.size)?;
                 walgit_store::util::collect(
                     body,
                     usize::try_from(meta.size).map_err(|e| WalError::Corrupt(e.to_string()))?,
